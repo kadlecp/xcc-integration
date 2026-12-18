@@ -373,7 +373,8 @@ def process_entities(
     for entity in entities_with_descriptors:
         prop = entity["attributes"]["field_name"]
         page = entity["attributes"].get("page", "unknown")
-        device_key = _normalize_page_to_device(page, prop)
+        # TECO-firmware entities carry their device; page names don't map.
+        device_key = entity["attributes"].get("device_key") or _normalize_page_to_device(page, prop)
         entities_by_page.setdefault(device_key, []).append(entity)
 
     if entities_without_descriptors:

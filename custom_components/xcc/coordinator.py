@@ -45,6 +45,7 @@ from .entity_helpers import (
     process_entities as _process_entities_core,
     qualify_circuit_name,
 )
+from .teco import CONF_FIRMWARE, FIRMWARE_TECO
 from .value_writer import resolve_property
 
 _LOGGER = logging.getLogger(__name__)
@@ -68,8 +69,12 @@ class XCCDataUpdateCoordinator(DataUpdateCoordinator):
         # Set language preference from config or default
         self.language = entry.data.get(CONF_LANGUAGE, DEFAULT_LANGUAGE)
 
-        # Set update interval from config or default
-        scan_interval = entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
+        # Set update interval from config or default (options win, so the
+        # Configure dialog takes effect after its reload)
+        scan_interval = entry.options.get(
+            CONF_SCAN_INTERVAL,
+            entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
+        )
         update_interval = timedelta(seconds=scan_interval)
 
         super().__init__(
@@ -101,6 +106,15 @@ class XCCDataUpdateCoordinator(DataUpdateCoordinator):
         self._pages_discovered = False
         self._discovered_descriptor_pages = []
         self._discovered_data_pages = []
+
+        # Older TECO firmware: own page set, no descriptors (see teco.py).
+        self.is_teco = entry.data.get(CONF_FIRMWARE) == FIRMWARE_TECO
+        self._teco_last_slow_poll: float | None = None
+        self._teco_dirty_pages: set[str] = set()
+        self._teco_backoff_until = 0.0
+        self._teco_pages: dict[str, str] = {}
+        self._teco_retry_unsub = None
+        self.teco_failed_polls = 0
 
         self._update_lock = asyncio.Lock()  # Prevent concurrent updates
         self._last_update_time = 0  # Track last update time
@@ -228,6 +242,9 @@ class XCCDataUpdateCoordinator(DataUpdateCoordinator):
 
             client = self._client
 
+            if self.is_teco:
+                return await self._async_update_teco(client)
+
             # Discover pages on first run
             if not self._pages_discovered:
                 await self._discover_pages(client)
@@ -349,6 +366,123 @@ class XCCDataUpdateCoordinator(DataUpdateCoordinator):
             raise UpdateFailed(
                 f"Error communicating with XCC controller: {err}"
             ) from err
+
+    async def _async_update_teco(self, client) -> dict[str, Any]:
+        """One poll of a TECO-firmware controller (see teco.py)."""
+        import time
+
+        from .teco import (
+            TECO_BACKOFF,
+            TECO_REQUEST_GAP,
+            TECO_SLOW_PAGES,
+            build_entities,
+            entity_configs,
+            pages_to_poll,
+        )
+
+        if not self.entity_configs:
+            self.entity_configs = entity_configs()
+
+        now = time.monotonic()
+        if now < self._teco_backoff_until - 1 and self.data:
+            # Pausing after a failed request (a retry is scheduled): keep the
+            # last values, don't poll.
+            return self.data
+
+        pages = pages_to_poll(now, self._teco_last_slow_poll, self._teco_dirty_pages)
+        pages_data: dict[str, str] = {}
+        failed = False
+        for page in pages:
+            # Gap before every request, including the first: a write may have
+            # just gone out.
+            await asyncio.sleep(TECO_REQUEST_GAP)
+            try:
+                pages_data[page] = await asyncio.wait_for(
+                    client.fetch_page(page), timeout=DEFAULT_TIMEOUT
+                )
+            except Exception as err:  # noqa: BLE001 - any failure stops the poll
+                # The web server wedges under load: stop at the first failure and
+                # stay away for a while instead of hammering it.
+                failed = True
+                self._teco_backoff_until = time.monotonic() + TECO_BACKOFF
+                if self.data:
+                    # After setup only: a failed first refresh is retried by
+                    # HA's own setup retry, with a new coordinator.
+                    self._schedule_teco_retry(TECO_BACKOFF)
+                _LOGGER.warning(
+                    "XCC %s: fetching %s failed (%s); pausing polls for %ds",
+                    self.ip_address, page, err or type(err).__name__, TECO_BACKOFF,
+                )
+                break
+
+        self._note_teco_result(failed)
+        if not pages_data:
+            raise UpdateFailed(f"no data page fetched from {self.ip_address}")
+
+        self._teco_dirty_pages -= set(pages_data)
+        if all(p in pages_data for p in TECO_SLOW_PAGES):
+            self._teco_last_slow_poll = now
+
+        missing = [p for p in pages if p not in pages_data]
+        # Pages not fetched this poll (slow tier, or after a failure) keep
+        # their previous values.
+        merged = {**self._teco_pages, **pages_data}
+        self._teco_pages = merged
+        processed = self._process_entities(build_entities(merged, self.language))
+        self._note_gather_result(missing, poll_failed=False, expected=len(pages))
+
+        if not self.device_info:
+            english = self.language == LANGUAGE_ENGLISH
+            self.device_info = {
+                "identifiers": {(DOMAIN, self.ip_address)},
+                "name": f"XCC {'Controller' if english else 'Regulátor'} ({self.ip_address})",
+                "manufacturer": "XCC",
+                "model": "Heat Pump Controller (TECO)" if english else "Regulátor TČ (TECO)",
+                "sw_version": "Unknown",
+                "configuration_url": f"http://{self.ip_address}",
+            }
+            self._init_device_info()
+        return processed
+
+    def _schedule_teco_retry(self, delay: float) -> None:
+        """Retry once the back-off ends, independent of the scan interval."""
+        from homeassistant.helpers.event import async_call_later
+
+        if self._teco_retry_unsub:
+            self._teco_retry_unsub()
+
+        async def _retry(_now) -> None:
+            self._teco_retry_unsub = None
+            await self.async_request_refresh()
+
+        self._teco_retry_unsub = async_call_later(self.hass, delay, _retry)
+
+    def _note_teco_result(self, failed: bool) -> None:
+        """Raise a Repairs issue when the controller stays unresponsive.
+
+        One failure is usually transient (the poll backs off for a minute);
+        when the retry after the back-off fails too, the web server is
+        typically wedged and only a power cycle of the heat pump helps.
+        """
+        from .teco import TECO_FAILED_POLLS_ALERT
+
+        self.teco_failed_polls = self.teco_failed_polls + 1 if failed else 0
+        issue_id = f"teco_unresponsive_{self.ip_address}"
+        if self.teco_failed_polls >= TECO_FAILED_POLLS_ALERT:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id,
+                is_fixable=False,
+                severity=ir.IssueSeverity.ERROR,
+                translation_key="teco_unresponsive",
+                translation_placeholders={
+                    "ip": self.ip_address,
+                    "polls": str(self.teco_failed_polls),
+                },
+            )
+        elif not failed:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
 
     def _process_entities(self, entities: list[dict[str, Any]]) -> dict[str, Any]:
         """Process raw entities into organized data structure with priority-based device assignment.
@@ -566,6 +700,12 @@ class XCCDataUpdateCoordinator(DataUpdateCoordinator):
             resolution = resolve_property(entity_id, self.data, self.entity_configs)
             prop = resolution.prop
             internal_name = resolution.internal_name
+            if self.is_teco:
+                from .teco import write_page
+
+                # Refetch that page on the next poll even if it is a slow one.
+                if page := write_page(prop):
+                    self._teco_dirty_pages.add(page)
 
             if not prop:
                 _LOGGER.error(
@@ -644,6 +784,9 @@ class XCCDataUpdateCoordinator(DataUpdateCoordinator):
 
     async def async_shutdown(self) -> None:
         """Shutdown the coordinator and clean up resources."""
+        if self._teco_retry_unsub:
+            self._teco_retry_unsub()
+            self._teco_retry_unsub = None
         if self._client is not None:
             _LOGGER.debug("Closing persistent XCC client for %s", self.ip_address)
             try:

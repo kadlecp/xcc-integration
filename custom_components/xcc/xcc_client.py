@@ -15,9 +15,11 @@ from yarl import URL
 
 try:
     from .descriptor_parser import XCCDescriptorParser
+    from .teco import write_page as teco_write_page
 except ImportError:
     # For standalone usage
     from descriptor_parser import XCCDescriptorParser
+    from teco import write_page as teco_write_page
 
 # Global lock to prevent concurrent authentication attempts to the same IP
 _auth_locks = {}
@@ -1078,6 +1080,9 @@ class XCCClient:
             lookup_props, prop_circuit = unqualify_circuit_prop(prop)
             if prop_circuit is not None:
                 page_to_fetch = okruh_data_page(prop_circuit)
+            else:
+                # TECO firmware: the catalog names the owning page.
+                page_to_fetch = teco_write_page(prop)
 
             tuv_keywords = ["TUV", "DHW", "ZASOBNIK", "TEPLOTA", "TALT"]
             if page_to_fetch is not None:

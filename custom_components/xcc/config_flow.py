@@ -33,6 +33,7 @@ from .const import (
     LANGUAGE_CZECH,
     LANGUAGE_ENGLISH,
 )
+from .teco import CONF_FIRMWARE, FIRMWARE_TECO, TECO_PROBE_PAGE, is_teco_page
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -73,6 +74,7 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
     username = data[CONF_USERNAME]
     password = data[CONF_PASSWORD]
 
+    firmware = None
     # Test connection to XCC controller
     try:
         async with XCCClient(
@@ -81,10 +83,25 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
             password=password,
         ) as client:
             # Try to fetch a basic page to validate connection
-            await asyncio.wait_for(
-                client.fetch_page("stavjed.xml"),
-                timeout=DEFAULT_TIMEOUT,
-            )
+            try:
+                await asyncio.wait_for(
+                    client.fetch_page("stavjed.xml"),
+                    timeout=DEFAULT_TIMEOUT,
+                )
+            except TimeoutError:
+                raise
+            except Exception as err:
+                # Older TECO firmware has no stavjed.xml (404); recognise it by
+                # its main page instead.
+                await asyncio.sleep(1)
+                main = await asyncio.wait_for(
+                    client.fetch_page(TECO_PROBE_PAGE),
+                    timeout=DEFAULT_TIMEOUT,
+                )
+                if not is_teco_page(main):
+                    raise err
+                firmware = FIRMWARE_TECO
+                _LOGGER.info("XCC controller %s runs the older TECO firmware", ip_address)
     except TimeoutError as err:
         raise CannotConnect("Connection timeout") from err
     except aiohttp.ClientError as err:
@@ -100,6 +117,7 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
         "username": username,
         "password": password,
         "scan_interval": data[CONF_SCAN_INTERVAL],
+        CONF_FIRMWARE: firmware,
     }
 
 
@@ -139,6 +157,8 @@ class XCCConfigFlow(ConfigFlow, domain=DOMAIN):
                 # Force entity type to integration (MQTT option removed)
                 config_data = user_input.copy()
                 config_data[CONF_ENTITY_TYPE] = ENTITY_TYPE_INTEGRATION
+                if info.get(CONF_FIRMWARE):
+                    config_data[CONF_FIRMWARE] = info[CONF_FIRMWARE]
                 return self.async_create_entry(title=info["title"], data=config_data)
 
         return self.async_show_form(

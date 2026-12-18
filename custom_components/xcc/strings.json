@@ -199,6 +199,10 @@
     "data_gathering_degraded": {
       "title": "XCC is not gathering all data",
       "description": "The XCC controller at {ip} has failed to return all data pages for {polls} consecutive polls (missing: {missing}). Entities from those pages may be stale or unavailable, and controls on them cannot be written. Check the controller's network reachability. This alert clears automatically once full data resumes."
+    },
+    "teco_unresponsive": {
+      "title": "XCC controller is not responding",
+      "description": "The XCC controller at {ip} failed {polls} polls in a row, including the retry after a one-minute pause. Its web server is probably stuck; power-cycle the heat pump to recover it. This alert clears automatically once polling succeeds again."
     }
   }
 }
