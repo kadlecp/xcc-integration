@@ -2,6 +2,35 @@
 
 All notable changes to the XCC Heat Pump Controller Home Assistant integration.
 
+## [1.16.3-teco.1] - 2026-12-18
+
+Fork release (kadlecp/xcc-integration), based on upstream 1.16.3.
+
+### ✨ Features
+
+#### **Older TECO-firmware controllers**
+Controllers whose web server reports "TECO Web Server" (e.g. v11.4) failed
+setup with `Failed to fetch stavjed.xml: 404`. Setup now recognises them by
+`MAIN.XML` and exposes 61 hand-checked entities: temperatures, heat pump
+power and current, room setpoints and on/off for both heating circuits,
+setback and room-influence modes, hot water limits and modes, and
+bivalence settings.
+
+Polling is gentle: 5 pages per scan interval, 4 settings pages every 30
+minutes or right after a write, 1 s between requests. The first failed
+request stops the poll and the next try comes a minute later; if that fails
+too, a Repairs issue asks for a power cycle of the heat pump.
+
+### 🐛 Bug Fixes
+
+#### **Scan interval from Configure takes effect**
+Changing the scan interval in Configure reloaded the entry but kept polling
+at the old rate. It now applies.
+
+#### **Session recovery on the HTML login page** (upstream PR #16)
+Newer firmware answers an expired session with an HTML login form; it is now
+recognised and the integration logs in again.
+
 ## [1.16.3] - 2026-12-04
 
 ### 🐛 Bug Fixes
